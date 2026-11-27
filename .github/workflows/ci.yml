@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: System libraries (GTK 4, libadwaita, X11, Xvfb)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev libx11-dev xvfb xauth
+
+      - name: Parser unit tests
+        run: zig build test --summary all
+
+      - name: Build (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Headless end-to-end sort test (real GTK app under Xvfb)
+        run: python3 scripts/check_sort.py zig-out/bin/isytask
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isytask-linux-x86_64
+          path: zig-out/bin/isytask

@@ -1,0 +1,8 @@
+.{
+    .name = .isytask,
+    .version = "0.1.0",
+    .fingerprint = 0x890c2fa0c0d65006,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

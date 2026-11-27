@@ -1,0 +1,308 @@
+//! Pure parsers for /proc and /sys text, plus Windows-style number formatting.
+//! No I/O, no GTK: everything here is unit-tested with `zig build test`.
+const std = @import("std");
+
+pub const ProcStat = struct {
+    comm: []const u8,
+    state: u8,
+    ppid: i32,
+    ticks: u64, // utime + stime
+    nice: i32,
+    threads: u32,
+    starttime: u64,
+};
+
+/// /proc/<pid>/stat. `comm` may contain spaces and ')' so we split on the LAST ')'.
+pub fn procStat(buf: []const u8) ?ProcStat {
+    const open = std.mem.indexOfScalar(u8, buf, '(') orelse return null;
+    const close = std.mem.lastIndexOfScalar(u8, buf, ')') orelse return null;
+    if (close < open or close + 2 >= buf.len) return null;
+    var it = std.mem.tokenizeScalar(u8, buf[close + 2 ..], ' ');
+    var f: [20][]const u8 = undefined;
+    var n: usize = 0;
+    while (it.next()) |tok| : (n += 1) {
+        if (n == f.len) break;
+        f[n] = tok;
+    }
+    if (n < 20) return null;
+    // indices relative to the field after ')': 0=state 1=ppid 11=utime 12=stime 16=nice 17=threads 19=starttime
+    return .{
+        .comm = buf[open + 1 .. close],
+        .state = f[0][0],
+        .ppid = std.fmt.parseInt(i32, f[1], 10) catch return null,
+        .ticks = (std.fmt.parseInt(u64, f[11], 10) catch return null) +
+            (std.fmt.parseInt(u64, f[12], 10) catch return null),
+        .nice = std.fmt.parseInt(i32, f[16], 10) catch 0,
+        .threads = std.fmt.parseInt(u32, f[17], 10) catch 1,
+        .starttime = std.fmt.parseInt(u64, f[19], 10) catch 0,
+    };
+}
+
+/// /proc/<pid>/statm -> private resident pages (resident - shared).
+pub fn statmPrivatePages(buf: []const u8) u64 {
+    var it = std.mem.tokenizeAny(u8, buf, " \n");
+    _ = it.next() orelse return 0;
+    const res = std.fmt.parseInt(u64, it.next() orelse return 0, 10) catch return 0;
+    const shared = std.fmt.parseInt(u64, it.next() orelse return 0, 10) catch return 0;
+    return res -| shared;
+}
+
+/// First number after `key` in "Key:  123 ..." line-oriented files (status, io, meminfo).
+pub fn keyNumber(buf: []const u8, key: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, buf, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, key)) continue;
+        var it = std.mem.tokenizeAny(u8, line[key.len..], " \t:");
+        return std.fmt.parseInt(u64, it.next() orelse return null, 10) catch null;
+    }
+    return null;
+}
+
+pub const CpuTimes = struct { total: u64 = 0, idle: u64 = 0 };
+
+/// One "cpu..." line of /proc/stat.
+pub fn cpuLine(line: []const u8) ?CpuTimes {
+    var it = std.mem.tokenizeScalar(u8, line, ' ');
+    const head = it.next() orelse return null;
+    if (!std.mem.startsWith(u8, head, "cpu")) return null;
+    var ct: CpuTimes = .{};
+    var i: usize = 0;
+    while (it.next()) |tok| : (i += 1) {
+        if (i >= 8) break; // guest/guest_nice are already counted in user/nice
+        const v = std.fmt.parseInt(u64, tok, 10) catch return null;
+        ct.total += v;
+        if (i == 3 or i == 4) ct.idle += v; // idle + iowait
+    }
+    return ct;
+}
+
+pub const DiskStat = struct { name: []const u8, sectors_read: u64, sectors_written: u64, io_ms: u64 };
+
+pub fn diskLine(line: []const u8) ?DiskStat {
+    var it = std.mem.tokenizeScalar(u8, line, ' ');
+    var f: [13][]const u8 = undefined;
+    var n: usize = 0;
+    while (it.next()) |tok| : (n += 1) {
+        if (n == f.len) break;
+        f[n] = tok;
+    }
+    if (n < 13) return null;
+    return .{
+        .name = f[2],
+        .sectors_read = std.fmt.parseInt(u64, f[5], 10) catch return null,
+        .sectors_written = std.fmt.parseInt(u64, f[9], 10) catch return null,
+        .io_ms = std.fmt.parseInt(u64, f[12], 10) catch return null,
+    };
+}
+
+pub const NetStat = struct { name: []const u8, rx: u64, tx: u64 };
+
+pub fn netLine(line: []const u8) ?NetStat {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return null;
+    const name = std.mem.trim(u8, line[0..colon], " ");
+    var it = std.mem.tokenizeScalar(u8, line[colon + 1 ..], ' ');
+    var f: [9][]const u8 = undefined;
+    var n: usize = 0;
+    while (it.next()) |tok| : (n += 1) {
+        if (n == f.len) break;
+        f[n] = tok;
+    }
+    if (n < 9) return null;
+    return .{
+        .name = name,
+        .rx = std.fmt.parseInt(u64, f[0], 10) catch return null,
+        .tx = std.fmt.parseInt(u64, f[8], 10) catch return null,
+    };
+}
+
+pub const Gpu = struct {
+    name: []const u8,
+    util: f64,
+    mem_used_mib: f64,
+    mem_total_mib: f64,
+    temp: ?f64,
+    power: ?f64,
+};
+
+/// One line of `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits`
+pub fn nvidiaLine(line: []const u8) ?Gpu {
+    var it = std.mem.splitScalar(u8, line, ',');
+    var f: [6][]const u8 = undefined;
+    var n: usize = 0;
+    while (it.next()) |tok| : (n += 1) {
+        if (n == f.len) break;
+        f[n] = std.mem.trim(u8, tok, " \r");
+    }
+    if (n < 6) return null;
+    return .{
+        .name = f[0],
+        .util = std.fmt.parseFloat(f64, f[1]) catch 0,
+        .mem_used_mib = std.fmt.parseFloat(f64, f[2]) catch 0,
+        .mem_total_mib = std.fmt.parseFloat(f64, f[3]) catch 0,
+        .temp = std.fmt.parseFloat(f64, f[4]) catch null,
+        .power = std.fmt.parseFloat(f64, f[5]) catch null,
+    };
+}
+
+/// /etc/passwd line -> (name, uid)
+pub fn passwdLine(line: []const u8) ?struct { name: []const u8, uid: u32 } {
+    var it = std.mem.splitScalar(u8, line, ':');
+    const name = it.next() orelse return null;
+    _ = it.next() orelse return null;
+    const uid = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    return .{ .name = name, .uid = uid };
+}
+
+/// Group key for kernel threads: "kworker/u32:5-events" -> "kworker".
+pub fn kernelGroupName(comm: []const u8) []const u8 {
+    const cut = std.mem.indexOfAny(u8, comm, "/:") orelse comm.len;
+    return if (cut == 0) comm else comm[0..cut];
+}
+
+// ------------------------------------------------------------------ format
+/// Spanish-Windows decimals use a comma: "12,5".
+fn comma(s: []u8) []u8 {
+    for (s) |*ch| {
+        if (ch.* == '.') ch.* = ',';
+    }
+    return s;
+}
+
+pub fn pct(buf: []u8, v: f64) [:0]const u8 {
+    const s = std.fmt.bufPrintSentinel(buf, "{d:.1} %", .{v}, 0) catch return "?";
+    _ = comma(s);
+    return s;
+}
+
+/// Process memory column, always MB like Windows.
+pub fn mb(buf: []u8, n: u64) [:0]const u8 {
+    const v = @as(f64, @floatFromInt(n)) / (1024.0 * 1024.0);
+    const s = std.fmt.bufPrintSentinel(buf, "{d:.1} MB", .{v}, 0) catch return "?";
+    _ = comma(s);
+    return s;
+}
+
+/// Bytes with an adaptive unit: "512 KB", "3,4 GB".
+pub fn bytes(buf: []u8, n: f64) [:0]const u8 {
+    const units = [_][]const u8{ "B", "KB", "MB", "GB", "TB" };
+    var v = n;
+    var u: usize = 0;
+    while (v >= 1024 and u + 1 < units.len) : (u += 1) v /= 1024;
+    const s = (if (u == 0)
+        std.fmt.bufPrintSentinel(buf, "{d:.0} {s}", .{ v, units[u] }, 0)
+    else
+        std.fmt.bufPrintSentinel(buf, "{d:.1} {s}", .{ v, units[u] }, 0)) catch return "?";
+    _ = comma(s);
+    return s;
+}
+
+pub fn rate(buf: []u8, bytes_per_s: f64) [:0]const u8 {
+    var tmp: [32]u8 = undefined;
+    const b = bytes(&tmp, bytes_per_s);
+    return std.fmt.bufPrintSentinel(buf, "{s}/s", .{b}, 0) catch "?";
+}
+
+/// Network uses bits per second like Windows: "Kbps", "Mbps".
+pub fn bits(buf: []u8, bytes_per_s: f64) [:0]const u8 {
+    var v = bytes_per_s * 8;
+    const units = [_][]const u8{ "bps", "Kbps", "Mbps", "Gbps" };
+    var u: usize = 0;
+    while (v >= 1000 and u + 1 < units.len) : (u += 1) v /= 1000;
+    const s = std.fmt.bufPrintSentinel(buf, "{d:.1} {s}", .{ v, units[u] }, 0) catch return "?";
+    _ = comma(s);
+    return s;
+}
+
+/// Uptime "d:hh:mm:ss" like the CPU page in Windows.
+pub fn uptime(buf: []u8, secs: u64) [:0]const u8 {
+    return std.fmt.bufPrintSentinel(buf, "{d}:{d:0>2}:{d:0>2}:{d:0>2}", .{
+        secs / 86400, (secs / 3600) % 24, (secs / 60) % 60, secs % 60,
+    }, 0) catch "?";
+}
+
+/// Windows heat-map background for a 0..100 load value (null = no tint).
+pub fn heat(v: f64) ?[:0]const u8 {
+    if (v < 0.5) return null;
+    if (v < 5) return "rgba(255,196,0,0.12)";
+    if (v < 15) return "rgba(255,196,0,0.25)";
+    if (v < 35) return "rgba(255,170,0,0.38)";
+    if (v < 60) return "rgba(255,140,0,0.50)";
+    return "rgba(255,90,0,0.62)";
+}
+
+// ------------------------------------------------------------------- tests
+const t = std.testing;
+
+test "procStat handles spaces and parens in comm" {
+    const line = "1234 (Web Content (x)) S 1000 1234 1234 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 31 0 98765 1000 200 18446744073709551615";
+    const s = procStat(line).?;
+    try t.expectEqualStrings("Web Content (x)", s.comm);
+    try t.expectEqual(@as(u8, 'S'), s.state);
+    try t.expectEqual(@as(i32, 1000), s.ppid);
+    try t.expectEqual(@as(u64, 300), s.ticks);
+    try t.expectEqual(@as(i32, 0), s.nice);
+    try t.expectEqual(@as(u32, 31), s.threads);
+    try t.expectEqual(@as(u64, 98765), s.starttime);
+}
+
+test "procStat rejects truncated input" {
+    try t.expect(procStat("12 (x) S 1") == null);
+    try t.expect(procStat("garbage") == null);
+}
+
+test "statm private pages saturates" {
+    try t.expectEqual(@as(u64, 70), statmPrivatePages("500 100 30 1 0 50 0\n"));
+    try t.expectEqual(@as(u64, 0), statmPrivatePages("500 10 30 1 0 50 0\n"));
+}
+
+test "keyNumber reads status, io and meminfo" {
+    try t.expectEqual(@as(?u64, 1000), keyNumber("Name:\tbash\nUid:\t1000\t1000\t1000\t1000\n", "Uid:"));
+    try t.expectEqual(@as(?u64, 4096), keyNumber("rchar: 1\nread_bytes: 4096\nwrite_bytes: 0\n", "read_bytes:"));
+    try t.expectEqual(@as(?u64, 16000000), keyNumber("MemTotal:       16000000 kB\n", "MemTotal:"));
+    try t.expect(keyNumber("a: 1\n", "b:") == null);
+}
+
+test "cpuLine sums the first 8 fields, idle = idle + iowait" {
+    const c = cpuLine("cpu  100 5 50 800 20 3 2 0 7 0").?;
+    try t.expectEqual(@as(u64, 980), c.total);
+    try t.expectEqual(@as(u64, 820), c.idle);
+    try t.expect(cpuLine("intr 1 2 3") == null);
+}
+
+test "diskLine and netLine" {
+    const d = diskLine(" 259       0 nvme0n1 1000 0 2048 10 500 0 4096 20 0 777 30 0 0 0 0").?;
+    try t.expectEqualStrings("nvme0n1", d.name);
+    try t.expectEqual(@as(u64, 2048), d.sectors_read);
+    try t.expectEqual(@as(u64, 4096), d.sectors_written);
+    try t.expectEqual(@as(u64, 777), d.io_ms);
+    const n = netLine("  wlo1: 123456 10 0 0 0 0 0 0 654321 20 0 0 0 0 0 0").?;
+    try t.expectEqualStrings("wlo1", n.name);
+    try t.expectEqual(@as(u64, 123456), n.rx);
+    try t.expectEqual(@as(u64, 654321), n.tx);
+}
+
+test "nvidiaLine tolerates [N/A]" {
+    const g = nvidiaLine("NVIDIA GeForce RTX 4050 Laptop GPU, 7, 5171, 6141, 56, [N/A]").?;
+    try t.expectEqualStrings("NVIDIA GeForce RTX 4050 Laptop GPU", g.name);
+    try t.expectEqual(@as(f64, 7), g.util);
+    try t.expectEqual(@as(?f64, 56), g.temp);
+    try t.expect(g.power == null);
+}
+
+test "kernel thread group names" {
+    try t.expectEqualStrings("kworker", kernelGroupName("kworker/u32:5-events"));
+    try t.expectEqualStrings("ksoftirqd", kernelGroupName("ksoftirqd/3"));
+    try t.expectEqualStrings("rcu_preempt", kernelGroupName("rcu_preempt"));
+}
+
+test "formatting uses comma decimals and adaptive units" {
+    var b: [64]u8 = undefined;
+    try t.expectEqualStrings("12,5 %", pct(&b, 12.5));
+    try t.expectEqualStrings("1,5 MB", mb(&b, 1572864));
+    try t.expectEqualStrings("512 B", bytes(&b, 512));
+    try t.expectEqualStrings("2,0 KB", bytes(&b, 2048));
+    try t.expectEqualStrings("1,0 MB/s", rate(&b, 1048576));
+    try t.expectEqualStrings("8,0 Kbps", bits(&b, 1000));
+    try t.expectEqualStrings("1:02:03:04", uptime(&b, 86400 + 2 * 3600 + 3 * 60 + 4));
+    try t.expect(heat(0) == null);
+}
