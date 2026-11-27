@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: System libraries (GTK 4, libadwaita, X11, Xvfb)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev libx11-dev xvfb xauth
+
+      - name: Parser unit tests
+        run: zig build test --summary all
+
+      - name: Build (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Headless end-to-end sort test (real GTK app under Xvfb)
+        run: python3 scripts/check_sort.py zig-out/bin/isytask
+
+      - name: Package .tar.gz and .deb
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          bash scripts/package.sh "$VERSION" amd64 zig-out/bin/isytask
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/isytask-*.tar.gz
+            dist/isytask_*.deb
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

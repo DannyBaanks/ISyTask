@@ -27,6 +27,8 @@ pub const Proc = struct {
     nice: i32,
     has_window: bool,
     wm_class: []const u8 = "", // WM_CLASS res_class of its window, if any
+    cgroup_app: []const u8 = "", // app id from /proc/<pid>/cgroup (app.slice), Wayland/X11 agnostic
+    in_bg_slice: bool = false, // true when in session.slice / background.slice / system.slice
     kernel: bool,
 
     pub fn section(p: Proc) Section {
@@ -59,9 +61,17 @@ pub const Nic = struct {
     have_prev: bool = false,
 };
 
+pub const GpuBackend = enum { amdgpu, intel, nvidia, generic };
+
 pub const Gpu = struct {
+    card: []const u8 = "", // e.g. "card1"
+    driver: []const u8 = "", // e.g. "amdgpu", "i915", "nvidia"
+    backend: GpuBackend = .generic,
+    hwmon_dir: [128]u8 = @splat(0), // e.g. "/sys/class/drm/card2/device/hwmon/hwmon10"
     name: [128]u8 = @splat(0),
     util: f64 = 0,
+    has_util: bool = false,
+    freq_mhz: ?f64 = null,
     mem_used: f64 = 0,
     mem_total: f64 = 0,
     temp: ?f64 = null,
@@ -98,7 +108,8 @@ pub const Sampler = struct {
     users: std.AutoHashMapUnmanaged(u32, [:0]const u8) = .empty,
     disks: std.ArrayList(Disk) = .empty,
     nics: std.ArrayList(Nic) = .empty,
-    gpu: Gpu = .{},
+    gpus: std.ArrayList(Gpu) = .empty,
+    has_nvidia: bool = false,
     cpu_model: [:0]const u8 = "CPU",
     last_ns: i96 = 0,
     dt: f64 = 1.0,
@@ -197,6 +208,154 @@ pub const Sampler = struct {
             const wifi = if (net.access(s.io, wl, .{})) |_| true else |_| false;
             try s.nics.append(s.gpa, .{ .name = try s.gpa.dupe(u8, e.name), .wifi = wifi });
         }
+        try s.discoverGpus();
+    }
+
+    fn isCardDir(name: []const u8) bool {
+        if (!std.mem.startsWith(u8, name, "card") or name.len <= 4) return false;
+        for (name[4..]) |ch| {
+            if (ch < '0' or ch > '9') return false;
+        }
+        return true;
+    }
+
+    fn readSmallFile(path: []const u8, out: []u8) ?[]u8 {
+        var z: [256]u8 = undefined;
+        const pz = std.fmt.bufPrintSentinel(&z, "{s}", .{path}, 0) catch return null;
+        const fd = c.open(pz.ptr, c.O_RDONLY | c.O_CLOEXEC);
+        if (fd < 0) return null;
+        defer _ = c.close(fd);
+        var len: usize = 0;
+        while (len < out.len) {
+            const n = c.read(fd, out[len..].ptr, out.len - len);
+            if (n < 0) return null;
+            if (n == 0) break;
+            len += @intCast(n);
+        }
+        return out[0..len];
+    }
+
+    fn loadPciIds(gpa: std.mem.Allocator) ?[]u8 {
+        for ([_][:0]const u8{ "/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids" }) |p| {
+            const fd = c.open(p.ptr, c.O_RDONLY | c.O_CLOEXEC);
+            if (fd < 0) continue;
+            defer _ = c.close(fd);
+            var list: std.ArrayList(u8) = .empty;
+            var chunk: [16384]u8 = undefined;
+            while (true) {
+                const n = c.read(fd, &chunk, chunk.len);
+                if (n <= 0) break;
+                list.appendSlice(gpa, chunk[0..@intCast(n)]) catch {
+                    list.deinit(gpa);
+                    return null;
+                };
+            }
+            return list.toOwnedSlice(gpa) catch null;
+        }
+        return null;
+    }
+
+    fn findHwmon(io: Io, dev_dir: []const u8, out: *[128]u8) void {
+        var p: [192]u8 = undefined;
+        const hp = std.fmt.bufPrint(&p, "{s}/hwmon", .{dev_dir}) catch return;
+        var dir = Io.Dir.openDirAbsolute(io, hp, .{ .iterate = true }) catch return;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |e| {
+            if (!std.mem.startsWith(u8, e.name, "hwmon")) continue;
+            _ = std.fmt.bufPrint(out, "{s}/{s}", .{ hp, e.name }) catch return;
+            return;
+        }
+    }
+
+    fn discoverGpus(s: *Sampler) !void {
+        var drm = Io.Dir.openDirAbsolute(s.io, "/sys/class/drm", .{ .iterate = true }) catch return;
+        defer drm.close(s.io);
+        var cards: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (cards.items) |name| s.gpa.free(name);
+            cards.deinit(s.gpa);
+        }
+        var it = drm.iterate();
+        while (try it.next(s.io)) |e| {
+            if (isCardDir(e.name)) try cards.append(s.gpa, try s.gpa.dupe(u8, e.name));
+        }
+        if (cards.items.len == 0) return;
+        std.mem.sort([]const u8, cards.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+
+        const pci_ids = loadPciIds(s.gpa);
+        defer if (pci_ids) |buf| s.gpa.free(buf);
+
+        for (cards.items) |card| {
+            var p: [256]u8 = undefined;
+            var tmp: [2048]u8 = undefined;
+            const dev_dir = std.fmt.bufPrint(&p, "/sys/class/drm/{s}/device", .{card}) catch continue;
+            var uev_path: [256]u8 = undefined;
+            const uev_txt = readSmallFile(std.fmt.bufPrint(&uev_path, "{s}/uevent", .{dev_dir}) catch continue, &tmp) orelse continue;
+            const driver = parse.ueventValue(uev_txt, "DRIVER") orelse "";
+            // Skip pure virtual/framebuffer drivers with no hardware metrics
+            if (std.mem.eql(u8, driver, "simpledrm") or std.mem.eql(u8, driver, "vkms") or
+                std.mem.eql(u8, driver, "bochs-drm") or std.mem.eql(u8, driver, "virtio-pci") or
+                std.mem.eql(u8, driver, "qxl") or std.mem.eql(u8, driver, "vmwgfx")) continue;
+
+            var vbuf: [32]u8 = undefined;
+            var dbuf: [32]u8 = undefined;
+            var vp: [256]u8 = undefined;
+            var dp: [256]u8 = undefined;
+            const vendor_raw = std.mem.trim(u8, readSmallFile(std.fmt.bufPrint(&vp, "{s}/vendor", .{dev_dir}) catch "", &vbuf) orelse "", " \n\r");
+            const device_raw = std.mem.trim(u8, readSmallFile(std.fmt.bufPrint(&dp, "{s}/device", .{dev_dir}) catch "", &dbuf) orelse "", " \n\r");
+            const vendor_hex = if (std.mem.startsWith(u8, vendor_raw, "0x")) vendor_raw[2..] else vendor_raw;
+            const device_hex = if (std.mem.startsWith(u8, device_raw, "0x")) device_raw[2..] else device_raw;
+
+            const backend: GpuBackend = if (std.mem.eql(u8, driver, "amdgpu") or std.ascii.eqlIgnoreCase(vendor_hex, "1002"))
+                .amdgpu
+            else if (std.mem.eql(u8, driver, "i915") or std.mem.eql(u8, driver, "xe") or std.ascii.eqlIgnoreCase(vendor_hex, "8086"))
+                .intel
+            else if (std.mem.eql(u8, driver, "nvidia"))
+                .nvidia
+            else
+                .generic;
+
+            var g: Gpu = .{
+                .card = try s.gpa.dupe(u8, card),
+                .driver = try s.gpa.dupe(u8, driver),
+                .backend = backend,
+            };
+            findHwmon(s.io, dev_dir, &g.hwmon_dir);
+
+            // Resolve display name: product_name -> pci.ids -> vendor fallback
+            var name_buf: [128]u8 = undefined;
+            var pp: [256]u8 = undefined;
+            const prod = if (readSmallFile(std.fmt.bufPrint(&pp, "{s}/product_name", .{dev_dir}) catch "", &name_buf)) |raw|
+                std.mem.trim(u8, raw, " \n\r")
+            else
+                "";
+            const resolved: []const u8 = if (prod.len > 0)
+                prod
+            else if (pci_ids != null and vendor_hex.len == 4 and device_hex.len == 4)
+                parse.pciIdsLookup(pci_ids.?, vendor_hex, device_hex, &name_buf) orelse switch (backend) {
+                    .amdgpu => "AMD GPU",
+                    .intel => "Intel GPU",
+                    .nvidia => "NVIDIA GPU",
+                    .generic => "GPU",
+                }
+            else switch (backend) {
+                .amdgpu => "AMD GPU",
+                .intel => "Intel GPU",
+                .nvidia => "NVIDIA GPU",
+                .generic => "GPU",
+            };
+            const n = @min(resolved.len, g.name.len - 1);
+            @memcpy(g.name[0..n], resolved[0..n]);
+
+            if (backend == .nvidia) s.has_nvidia = true;
+            try s.gpus.append(s.gpa, g);
+        }
+        s.sampleGpus();
     }
 
     fn userName(s: *Sampler, uid: u32) [:0]const u8 {
@@ -223,6 +382,7 @@ pub const Sampler = struct {
         snap.procs = try s.sampleProcs(a, &snap);
         s.sampleDisks();
         s.sampleNets();
+        s.sampleGpus();
         if (s.read("/proc/uptime")) |u| {
             var it = std.mem.tokenizeAny(u8, u, " .");
             snap.uptime_s = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
@@ -342,6 +502,20 @@ pub const Sampler = struct {
             gop.value_ptr.* = .{ .ticks = st.ticks, .io = io_total, .start = st.starttime };
             try seen.put(a, pid, {});
 
+            var cgroup_app: []const u8 = "";
+            var in_bg_slice = false;
+            if (!kernel) {
+                if (s.read(std.fmt.bufPrint(&p, "/proc/{d}/cgroup", .{pid}) catch continue)) |cg_txt| {
+                    var cg_buf: [128]u8 = undefined;
+                    const cg = parse.parseCgroup(cg_txt, &cg_buf);
+                    if (cg.slice == .app and cg.app_id.len > 0) {
+                        cgroup_app = try a.dupe(u8, cg.app_id);
+                    } else if (cg.slice == .session or cg.slice == .background or cg.slice == .system) {
+                        in_bg_slice = true;
+                    }
+                }
+            }
+
             snap.n_threads += st.threads;
             try list.append(a, .{
                 .pid = pid,
@@ -360,6 +534,8 @@ pub const Sampler = struct {
                 .nice = st.nice,
                 .has_window = s.win_pids.contains(pid),
                 .wm_class = if (s.win_pids.getPtr(pid)) |wc| try a.dupe(u8, wc.slice()) else "",
+                .cgroup_app = cgroup_app,
+                .in_bg_slice = in_bg_slice,
                 .kernel = kernel,
             });
         }
@@ -428,17 +604,96 @@ pub const Sampler = struct {
         }
     }
 
-    /// Parse the output of nvidia-smi (fetched asynchronously by the UI).
-    pub fn setGpu(s: *Sampler, out: []const u8) void {
+    fn readSysU64(s: *Sampler, path: []const u8) ?u64 {
+        const txt = s.read(path) orelse return null;
+        return std.fmt.parseInt(u64, std.mem.trim(u8, txt, " \t\n\r"), 10) catch null;
+    }
+
+    fn readHwmon(s: *Sampler, g: *Gpu) void {
+        const hw = std.mem.sliceTo(&g.hwmon_dir, 0);
+        if (hw.len == 0) return;
+        var p: [192]u8 = undefined;
+        if (s.readSysU64(std.fmt.bufPrint(&p, "{s}/temp1_input", .{hw}) catch "")) |mc| {
+            g.temp = @as(f64, @floatFromInt(mc)) / 1000.0;
+        }
+        if (s.readSysU64(std.fmt.bufPrint(&p, "{s}/power1_average", .{hw}) catch "") orelse
+            s.readSysU64(std.fmt.bufPrint(&p, "{s}/power1_input", .{hw}) catch "")) |uw|
+        {
+            g.power = @as(f64, @floatFromInt(uw)) / 1e6;
+        }
+    }
+
+    /// Synchronous native sysfs sampling for AMD (amdgpu), Intel (i915/xe), and generic DRM GPUs.
+    /// Zero subprocesses, zero NVIDIA dependency.
+    pub fn sampleGpus(s: *Sampler) void {
+        var p: [192]u8 = undefined;
+        for (s.gpus.items) |*g| {
+            if (g.backend == .nvidia) continue; // updated asynchronously via nvidia-smi if present
+            const dev = std.fmt.bufPrint(&p, "/sys/class/drm/{s}/device", .{g.card}) catch continue;
+            var fp: [224]u8 = undefined;
+            g.has_util = false;
+            g.freq_mhz = null;
+            g.temp = null;
+            g.power = null;
+
+            if (s.readSysU64(std.fmt.bufPrint(&fp, "{s}/gpu_busy_percent", .{dev}) catch "")) |busy| {
+                g.util = @min(100.0, @as(f64, @floatFromInt(busy)));
+                g.has_util = true;
+            } else if (g.backend == .intel) {
+                // Intel i915/xe: estimate activity from current vs max GPU clock when busy % is unavailable unprivileged.
+                const act = s.readSysU64(std.fmt.bufPrint(&fp, "/sys/class/drm/{s}/gt/gt0/rps_act_freq_mhz", .{g.card}) catch "") orelse
+                    s.readSysU64(std.fmt.bufPrint(&fp, "/sys/class/drm/{s}/gt_act_freq_mhz", .{g.card}) catch "");
+                const max = s.readSysU64(std.fmt.bufPrint(&fp, "/sys/class/drm/{s}/gt/gt0/rps_max_freq_mhz", .{g.card}) catch "") orelse
+                    s.readSysU64(std.fmt.bufPrint(&fp, "/sys/class/drm/{s}/gt_max_freq_mhz", .{g.card}) catch "");
+                if (act) |a_mhz| {
+                    g.freq_mhz = @floatFromInt(a_mhz);
+                    if (max) |m_mhz| if (m_mhz > 0) {
+                        g.util = @min(100.0, 100.0 * @as(f64, @floatFromInt(a_mhz)) / @as(f64, @floatFromInt(m_mhz)));
+                        g.has_util = true;
+                    };
+                }
+            }
+
+            // Dedicated VRAM (amdgpu / Intel Arc / discrete); fallback to GTT for integrated AMD APUs if VRAM is 0.
+            var v_used = s.readSysU64(std.fmt.bufPrint(&fp, "{s}/mem_info_vram_used", .{dev}) catch "") orelse 0;
+            var v_total = s.readSysU64(std.fmt.bufPrint(&fp, "{s}/mem_info_vram_total", .{dev}) catch "") orelse 0;
+            if (v_total == 0) {
+                v_used = s.readSysU64(std.fmt.bufPrint(&fp, "{s}/mem_info_gtt_used", .{dev}) catch "") orelse 0;
+                v_total = s.readSysU64(std.fmt.bufPrint(&fp, "{s}/mem_info_gtt_total", .{dev}) catch "") orelse 0;
+            }
+            g.mem_used = @floatFromInt(v_used);
+            g.mem_total = @floatFromInt(v_total);
+
+            s.readHwmon(g);
+            g.valid = g.has_util or g.mem_total > 0 or g.temp != null or g.power != null;
+        }
+    }
+
+    /// Parse the output of nvidia-smi (fetched asynchronously by the UI) and update NVIDIA GPU entries.
+    pub fn setNvidiaGpus(s: *Sampler, out: []const u8) bool {
         var lines = std.mem.splitScalar(u8, out, '\n');
-        const line = lines.next() orelse return;
-        const g = parse.nvidiaLine(line) orelse {
-            s.gpu.valid = false;
-            return;
-        };
-        s.gpu = .{ .util = g.util, .mem_used = g.mem_used_mib * 1048576, .mem_total = g.mem_total_mib * 1048576, .temp = g.temp, .power = g.power, .valid = true };
-        const n = @min(g.name.len, s.gpu.name.len - 1);
-        @memcpy(s.gpu.name[0..n], g.name[0..n]);
+        var updated = false;
+        for (s.gpus.items) |*g| {
+            if (g.backend != .nvidia) continue;
+            while (lines.next()) |line| {
+                const trimmed = std.mem.trim(u8, line, " \r\t");
+                if (trimmed.len == 0) continue;
+                const parsed = parse.nvidiaLine(trimmed) orelse continue;
+                g.util = parsed.util;
+                g.has_util = true;
+                g.mem_used = parsed.mem_used_mib * 1048576.0;
+                g.mem_total = parsed.mem_total_mib * 1048576.0;
+                g.temp = parsed.temp;
+                g.power = parsed.power;
+                g.valid = true;
+                g.name = @splat(0);
+                const n = @min(parsed.name.len, g.name.len - 1);
+                @memcpy(g.name[0..n], parsed.name[0..n]);
+                updated = true;
+                break;
+            }
+        }
+        return updated;
     }
 };
 

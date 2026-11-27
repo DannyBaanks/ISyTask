@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=ISyTask
+GenericName=Administrador de tareas
+Comment=Administrador de tareas al estilo de Windows para GNOME/Linux
+Exec=isytask
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=task;manager;processes;cpu;memory;gpu;systemd;monitor;administrador;tareas;
+StartupWMClass=dev.isyco.IsyTask
+StartupNotify=true

@@ -75,6 +75,8 @@ const Dev = struct {
     big: *Graph,
     big2: ?*Graph = null,
     sub: *c.GtkWidget,
+    model_lbl: ?*c.GtkWidget = null,
+    row_widget: ?*c.GtkWidget = null,
     scale1: ?*c.GtkWidget = null,
     scale2: ?*c.GtkWidget = null,
     tiles: [8]?*c.GtkWidget = @splat(null),
@@ -116,6 +118,8 @@ const App = struct {
 
     icons: std.StringHashMapUnmanaged(AppMeta) = .empty,
     noicon: std.StringHashMapUnmanaged(void) = .empty,
+    gui_apps: std.StringHashMapUnmanaged(void) = .empty,
+    hidden_apps: std.StringHashMapUnmanaged(void) = .empty,
     fallback_icon: *c.GIcon = undefined,
     query: [128]u8 = @splat(0),
     query_len: usize = 0,
@@ -189,6 +193,14 @@ fn putIcon(raw: []const u8, meta: AppMeta) void {
     G.icons.put(G.gpa, key, meta) catch {};
 }
 
+fn putKeySet(set: *std.StringHashMapUnmanaged(void), raw: []const u8) void {
+    var b: [128]u8 = undefined;
+    const k = normKey(&b, raw);
+    if (k.len == 0 or set.contains(k)) return;
+    const key = G.gpa.dupe(u8, k) catch return;
+    set.put(G.gpa, key, {}) catch {};
+}
+
 fn loadAppIcons() void {
     G.fallback_icon = c.g_themed_icon_new("application-x-executable").?;
     // launchers whose exe says nothing about the app they start
@@ -196,6 +208,7 @@ fn loadAppIcons() void {
     const all: ?*c.GList = c.g_app_info_get_all();
     // ourselves first: no .desktop is installed for isytask
     G.icons.put(G.gpa, "isytask", .{ .name = "Administrador de tareas", .icon = c.g_themed_icon_new("utilities-system-monitor").? }) catch {};
+    putKeySet(&G.gui_apps, "isytask");
     // pass 0: exe basename · pass 1: StartupWMClass · pass 2: desktop id.
     // Each pass runs twice, visible entries before NoDisplay ones, so
     // "Terminal" beats "Preferencias de la terminal" for gnome-terminal.
@@ -205,12 +218,22 @@ fn loadAppIcons() void {
         var l = all;
         while (l) |node| : (l = node.next) {
             const info: *c.GAppInfo = @ptrCast(@alignCast(node.data));
-            if ((c.g_app_info_should_show(info) != 0) != want_visible) continue;
-            const icon = c.g_app_info_get_icon(info) orelse continue;
-            const meta: AppMeta = .{
+            const is_visible = c.g_app_info_should_show(info) != 0;
+            if (is_visible != want_visible) continue;
+            const dinfo: *c.GDesktopAppInfo = @ptrCast(@alignCast(info));
+            const is_term = c.g_desktop_app_info_get_boolean(dinfo, "Terminal") != 0;
+            const icon = c.g_app_info_get_icon(info);
+            const meta: ?AppMeta = if (icon) |ic| .{
                 .name = G.gpa.dupeZ(u8, std.mem.span(c.g_app_info_get_display_name(info))) catch continue,
-                .icon = icon,
-            };
+                .icon = ic,
+            } else null;
+            const target_set: ?*std.StringHashMapUnmanaged(void) = if (is_visible and !is_term)
+                &G.gui_apps
+            else if (!is_visible)
+                &G.hidden_apps
+            else
+                null;
+
             switch (pass) {
                 0 => {
                     const exe_c = c.g_app_info_get_executable(info) orelse continue;
@@ -219,25 +242,66 @@ fn loadAppIcons() void {
                     for (skip) |sk| {
                         if (std.mem.eql(u8, sk, base)) skipped = true;
                     }
-                    if (!skipped) putIcon(base, meta);
+                    if (!skipped) {
+                        if (meta) |m| putIcon(base, m);
+                        if (target_set) |ts| putKeySet(ts, base);
+                    }
                 },
-                1 => if (c.g_desktop_app_info_get_startup_wm_class(@ptrCast(@alignCast(info)))) |wm| putIcon(std.mem.span(wm), meta),
+                1 => if (c.g_desktop_app_info_get_startup_wm_class(dinfo)) |wm| {
+                    const wms = std.mem.span(wm);
+                    if (meta) |m| putIcon(wms, m);
+                    if (target_set) |ts| putKeySet(ts, wms);
+                },
                 else => if (c.g_app_info_get_id(info)) |idc| {
                     const id = std.mem.span(idc);
-                    putIcon(id, meta); // "org.gnome.Terminal.desktop" -> "org.gnome.terminal"
+                    if (meta) |m| putIcon(id, m); // "org.gnome.Terminal.desktop" -> "org.gnome.terminal"
+                    if (target_set) |ts| putKeySet(ts, id);
                     const stem = if (std.mem.endsWith(u8, id, ".desktop")) id[0 .. id.len - 8] else id;
-                    if (std.mem.lastIndexOfScalar(u8, stem, '.')) |dot| putIcon(stem[dot + 1 ..], meta);
+                    if (std.mem.lastIndexOfScalar(u8, stem, '.')) |dot| {
+                        if (meta) |m| putIcon(stem[dot + 1 ..], m);
+                        if (target_set) |ts| putKeySet(ts, stem[dot + 1 ..]);
+                    }
                 },
             }
-            _ = c.g_object_ref(icon);
+            if (icon) |ic| _ = c.g_object_ref(ic);
         }
     }
+    // A visible GUI app always takes precedence over any secondary NoDisplay .desktop sharing a key.
+    var it = G.gui_apps.keyIterator();
+    while (it.next()) |kp| _ = G.hidden_apps.remove(kp.*);
 }
 
-fn metaFor(group: []const u8, wm_class: []const u8) ?AppMeta {
+fn isNativeApp(p: sys.Proc) bool {
+    if (p.has_window or p.pid == G.self_pid) return true;
+    if (p.kernel or p.uid < 1000) return false;
+    var b: [128]u8 = undefined;
+    if (p.cgroup_app.len > 0) {
+        const ck = normKey(&b, p.cgroup_app);
+        if (ck.len > 0 and G.hidden_apps.contains(ck)) return false;
+        // Also check short stem after last '.' (e.g. org.gnome.SettingsDaemon.DiskUtilityNotify)
+        if (std.mem.lastIndexOfScalar(u8, p.cgroup_app, '.')) |dot| {
+            const sk = normKey(&b, p.cgroup_app[dot + 1 ..]);
+            if (sk.len > 0 and G.hidden_apps.contains(sk)) return false;
+        }
+        return true;
+    }
+    if (!p.in_bg_slice and p.uid == G.sampler.self_uid) {
+        const gk = normKey(&b, p.group);
+        if (gk.len > 0 and G.gui_apps.contains(gk)) return true;
+    }
+    return false;
+}
+
+fn metaFor(group: []const u8, wm_class: []const u8, cgroup_app: []const u8) ?AppMeta {
     var b: [128]u8 = undefined;
     if (wm_class.len > 0) {
         if (G.icons.get(normKey(&b, wm_class))) |m| return m;
+    }
+    if (cgroup_app.len > 0) {
+        if (G.icons.get(normKey(&b, cgroup_app))) |m| return m;
+        if (std.mem.lastIndexOfScalar(u8, cgroup_app, '.')) |dot| {
+            if (G.icons.get(normKey(&b, cgroup_app[dot + 1 ..]))) |m| return m;
+        }
     }
     const k = normKey(&b, group);
     if (G.icons.get(k)) |m| return m;
@@ -543,7 +607,7 @@ fn updateProcesses(snap: *const sys.Snapshot) void {
         const gop = by.getOrPut(a, p.group) catch return;
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.idx.append(a, i) catch return;
-        if (p.has_window) gop.value_ptr.window = true;
+        if (isNativeApp(p)) gop.value_ptr.window = true;
         if (p.section() != .system) gop.value_ptr.all_system = false;
     }
 
@@ -575,13 +639,13 @@ fn updateProcesses(snap: *const sys.Snapshot) void {
         }
         const grp = g.?;
         var wm_class: []const u8 = "";
+        var cgroup_app: []const u8 = "";
         for (agg.idx.items) |i| {
-            if (snap.procs[i].wm_class.len > 0) {
-                wm_class = snap.procs[i].wm_class;
-                break;
-            }
+            if (wm_class.len == 0 and snap.procs[i].wm_class.len > 0) wm_class = snap.procs[i].wm_class;
+            if (cgroup_app.len == 0 and snap.procs[i].cgroup_app.len > 0) cgroup_app = snap.procs[i].cgroup_app;
+            if (wm_class.len > 0 and cgroup_app.len > 0) break;
         }
-        const meta = metaFor(kv.key_ptr.*, wm_class);
+        const meta = metaFor(kv.key_ptr.*, wm_class, cgroup_app);
         const icon = if (meta) |m| m.icon else G.fallback_icon;
 
         var cpu: f64 = 0;
@@ -752,7 +816,7 @@ fn updateDetails(snap: *const sys.Snapshot) void {
         if (!gop.found_existing) c.gtk_list_store_append(G.dstore, gop.value_ptr);
         var cb: [32]u8 = undefined;
         var mb: [32]u8 = undefined;
-        const icon = if (metaFor(p.group, p.wm_class)) |m| m.icon else G.fallback_icon;
+        const icon = if (metaFor(p.group, p.wm_class, p.cgroup_app)) |m| m.icon else G.fallback_icon;
         c.gtk_list_store_set(G.dstore, gop.value_ptr,
             @as(c_int, D.name), p.name.ptr,
             @as(c_int, D.icon), icon,
@@ -854,7 +918,13 @@ fn buildPerformance() *c.GtkWidget {
         const name = G.gpa.dupeZ(u8, n.name) catch "";
         addDev(.net, i, title, name, graph.net, "Rendimiento", null);
     }
-    addDev(.gpu, 0, "GPU 0", "NVIDIA", graph.gpu, "Uso de GPU", "Uso de memoria de GPU dedicada");
+    for (s.gpus.items, 0..) |g, i| {
+        var t: [32]u8 = undefined;
+        const title = std.fmt.bufPrintSentinel(&t, "GPU {d}", .{i}, 0) catch "GPU";
+        const model = G.gpa.dupeZ(u8, std.mem.sliceTo(&g.name, 0)) catch "GPU";
+        const cap2: ?[:0]const u8 = if (g.mem_total > 0 or g.backend == .nvidia) "Uso de memoria de GPU dedicada" else null;
+        addDev(.gpu, i, title, model, graph.gpu, "Uso de GPU", cap2);
+    }
     ui.connect(G.perf_list, "row-selected", &onPerfRow, null);
     c.gtk_list_box_select_row(G.perf_list, c.gtk_list_box_get_row_at_index(G.perf_list, 0));
     return root;
@@ -909,6 +979,8 @@ fn addDev(kind: DevKind, idx: usize, title: [:0]const u8, model: [:0]const u8, c
     c.gtk_label_set_xalign(@ptrCast(@alignCast(ml)), 1);
     c.gtk_label_set_ellipsize(@ptrCast(@alignCast(ml)), c.PANGO_ELLIPSIZE_END);
     c.gtk_box_append(@ptrCast(@alignCast(head)), ml);
+    dev.model_lbl = ml;
+    dev.row_widget = c.gtk_widget_get_parent(row);
     c.gtk_box_append(@ptrCast(@alignCast(page)), head);
 
     var graph_area: *c.GtkWidget = dev.big.widget;
@@ -974,9 +1046,9 @@ fn addDev(kind: DevKind, idx: usize, title: [:0]const u8, model: [:0]const u8, c
     const id = std.fmt.bufPrintSentinel(&b, "d{d}", .{G.devs.items.len}, 0) catch return;
     _ = c.gtk_stack_add_named(G.perf_stack, page, id.ptr);
     G.devs.append(G.gpa, dev) catch {};
-    if (kind == .gpu) {
-        // hidden until nvidia-smi answers once
-        c.gtk_widget_set_visible(c.gtk_widget_get_parent(row), 0);
+    if (kind == .gpu and idx < G.sampler.gpus.items.len and !G.sampler.gpus.items[idx].valid) {
+        // hidden until sysfs or nvidia-smi provides valid metrics
+        if (dev.row_widget) |rw| c.gtk_widget_set_visible(rw, 0);
     }
 }
 
@@ -1084,17 +1156,33 @@ fn updatePerformance(snap: *const sys.Snapshot) void {
                 setTile(dev, 4, "{s}", .{if (n.up) "Conectado" else "Desconectado"});
             },
             .gpu => {
-                const g = s.gpu;
+                if (dev.idx >= s.gpus.items.len) continue;
+                const g = s.gpus.items[dev.idx];
                 if (!g.valid) continue;
-                const vram = 100.0 * g.mem_used / @max(1.0, g.mem_total);
-                dev.mini.push(g.util, 0);
-                dev.big.push(g.util, 0);
-                if (dev.big2) |g2| g2.push(vram, 0);
-                setText(dev.sub, std.fmt.bufPrintSentinel(&sub, "{s}  {d:.0} %", .{ std.mem.sliceTo(&g.name, 0), g.util }, 0) catch "");
-                setTile(dev, 0, "{d:.0} %", .{g.util});
-                setTile(dev, 1, "{d:.1}/{d:.1} GB", .{ g.mem_used / 1073741824.0, g.mem_total / 1073741824.0 });
-                if (g.temp) |t| setTile(dev, 2, "{d:.0} °C", .{t});
-                if (g.power) |p| setTile(dev, 3, "{d:.1} W", .{p});
+                if (dev.row_widget) |rw| c.gtk_widget_set_visible(rw, 1);
+                const gname = std.mem.sliceTo(&g.name, 0);
+                var name_z: [128]u8 = undefined;
+                if (dev.model_lbl) |ml| {
+                    setText(ml, std.fmt.bufPrintSentinel(&name_z, "{s}", .{gname}, 0) catch "");
+                }
+                if (g.has_util) {
+                    dev.mini.push(g.util, 0);
+                    dev.big.push(g.util, 0);
+                    setText(dev.sub, std.fmt.bufPrintSentinel(&sub, "{s}  {d:.0} %", .{ gname, g.util }, 0) catch "");
+                    setTile(dev, 0, "{d:.0} %", .{g.util});
+                } else {
+                    setText(dev.sub, std.fmt.bufPrintSentinel(&sub, "{s}", .{gname}, 0) catch "");
+                    setTile(dev, 0, "—", .{});
+                }
+                if (g.mem_total > 0) {
+                    const vram = 100.0 * g.mem_used / @max(1.0, g.mem_total);
+                    if (dev.big2) |g2| g2.push(vram, 0);
+                    setTile(dev, 1, "{d:.1}/{d:.1} GB", .{ g.mem_used / 1073741824.0, g.mem_total / 1073741824.0 });
+                } else {
+                    setTile(dev, 1, "—", .{});
+                }
+                if (g.temp) |t| setTile(dev, 2, "{d:.0} °C", .{t}) else setTile(dev, 2, "—", .{});
+                if (g.power) |p| setTile(dev, 3, "{d:.1} W", .{p}) else setTile(dev, 3, "—", .{});
             },
         }
     }
@@ -1116,7 +1204,8 @@ fn loadavg(buf: []u8) []const u8 {
 
 // -------------------------------------------------------------------- GPU
 fn pollGpu() void {
-    if (G.gpu_busy or G.gpu_fail >= 3) return;
+    // Only poll nvidia-smi when an NVIDIA DRM device is present; AMD/Intel are sampled natively via sysfs.
+    if (!G.sampler.has_nvidia or G.gpu_busy or G.gpu_fail >= 3) return;
     var err: ?*c.GError = null;
     const argv = [_:null]?[*:0]const u8{ "nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits" };
     const proc = c.g_subprocess_newv(&argv, c.G_SUBPROCESS_FLAGS_STDOUT_PIPE | c.G_SUBPROCESS_FLAGS_STDERR_SILENCE, &err);
@@ -1139,18 +1228,11 @@ fn onGpu(src: ?*c.GObject, res: ?*c.GAsyncResult, _: ?*anyopaque) callconv(.c) v
         return;
     }
     defer c.g_free(out);
-    const was = G.sampler.gpu.valid;
-    G.sampler.setGpu(std.mem.span(out));
-    if (!G.sampler.gpu.valid) {
+    if (!G.sampler.setNvidiaGpus(std.mem.span(out))) {
         G.gpu_fail += 1;
         return;
     }
     G.gpu_fail = 0;
-    if (!was) {
-        // first answer: reveal the GPU row
-        const last = c.gtk_list_box_get_row_at_index(G.perf_list, @intCast(G.devs.items.len - 1));
-        if (last) |r| c.gtk_widget_set_visible(@ptrCast(@alignCast(r)), 1);
-    }
 }
 
 // ------------------------------------------------------------------- tick

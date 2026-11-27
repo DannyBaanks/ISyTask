@@ -144,6 +144,214 @@ pub fn nvidiaLine(line: []const u8) ?Gpu {
     };
 }
 
+pub const CgroupSlice = enum(u8) { app, session, background, system, other };
+pub const CgroupInfo = struct {
+    slice: CgroupSlice = .other,
+    app_id: []const u8 = "",
+};
+
+fn hexVal(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
+}
+
+/// Unescape systemd's \xHH sequences (e.g. \x2d -> '-') into `out`.
+pub fn unescapeCgroup(raw: []const u8, out: []u8) []const u8 {
+    var i: usize = 0;
+    var w: usize = 0;
+    while (i < raw.len and w < out.len) {
+        if (i + 3 < raw.len and raw[i] == '\\' and raw[i + 1] == 'x') {
+            if (hexVal(raw[i + 2])) |hi| {
+                if (hexVal(raw[i + 3])) |lo| {
+                    out[w] = (hi << 4) | lo;
+                    w += 1;
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out[w] = raw[i];
+        w += 1;
+        i += 1;
+    }
+    return out[0..w];
+}
+
+fn isHexOrDash(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |ch| {
+        if (!((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f') or (ch >= 'A' and ch <= 'F') or ch == '-')) return false;
+    }
+    return true;
+}
+
+/// Extract the application identifier from a systemd unit name inside app.slice.
+/// Examples:
+///   app-gnome-brave\x2dbrowser-1158455.scope       -> brave-browser
+///   app-com.google.Chrome-897390.scope             -> com.google.Chrome
+///   app-flatpak-com.spotify.Client-12345.scope     -> com.spotify.Client
+///   app-org.gnome.Terminal.slice                   -> org.gnome.Terminal
+///   snap.firefox.firefox-1234abcd.scope            -> firefox
+pub fn cgroupUnitAppId(unit: []const u8, out: []u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, unit, "vte-spawn-") or std.mem.startsWith(u8, unit, "tmux-spawn-")) return null;
+    var s = unescapeCgroup(unit, out);
+    if (std.mem.startsWith(u8, s, "snap.")) {
+        const rest = s[5..];
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+        return if (dot > 0) rest[0..dot] else null;
+    }
+    if (!std.mem.startsWith(u8, s, "app-")) return null;
+    if (std.mem.startsWith(u8, s, "app-gnome-session-manager")) return null;
+    s = s[4..];
+    // strip launcher prefix if present
+    for ([_][]const u8{ "gnome-", "flatpak-", "kde-", "dbus-" }) |pfx| {
+        if (std.mem.startsWith(u8, s, pfx) and s.len > pfx.len) {
+            s = s[pfx.len..];
+            break;
+        }
+    }
+    // strip unit type suffix
+    for ([_][]const u8{ ".scope", ".service", ".slice" }) |suf| {
+        if (std.mem.endsWith(u8, s, suf)) {
+            s = s[0 .. s.len - suf.len];
+            break;
+        }
+    }
+    // strip @autostart / @... instance
+    if (std.mem.indexOfScalar(u8, s, '@')) |at| s = s[0..at];
+    // strip trailing random/PID instance suffix "-12345" or "-<uuid>"
+    if (std.mem.lastIndexOfScalar(u8, s, '-')) |dash| {
+        const tail = s[dash + 1 ..];
+        if (tail.len > 0 and isHexOrDash(tail)) {
+            // UUIDs have multiple dashes; peel while last segment is hex/digits
+            var cut = dash;
+            while (cut > 0) {
+                if (std.mem.lastIndexOfScalar(u8, s[0..cut], '-')) |prev| {
+                    const seg = s[prev + 1 .. cut];
+                    if (seg.len >= 4 and isHexOrDash(seg)) {
+                        cut = prev;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (cut > 0) s = s[0..cut];
+        }
+    }
+    return if (s.len > 0) s else null;
+}
+
+/// Parse /proc/<pid>/cgroup (v2 unified or v1 systemd) to classify the process
+/// natively without talking to X11 or a Wayland compositor.
+pub fn parseCgroup(txt: []const u8, out: []u8) CgroupInfo {
+    var path: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, txt, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trimEnd(u8, line, "\r");
+        if (std.mem.startsWith(u8, trimmed, "0::")) {
+            path = trimmed[3..];
+            break;
+        }
+        if (path.len == 0) {
+            if (std.mem.indexOf(u8, trimmed, ":name=systemd:")) |idx| {
+                path = trimmed[idx + ":name=systemd:".len ..];
+            }
+        }
+    }
+    if (path.len == 0) return .{};
+    if (std.mem.indexOf(u8, path, "/system.slice/") != null or std.mem.endsWith(u8, path, "/system.slice")) {
+        return .{ .slice = .system };
+    }
+    if (std.mem.indexOf(u8, path, "/background.slice/") != null) {
+        return .{ .slice = .background };
+    }
+    if (std.mem.indexOf(u8, path, "/session.slice/") != null) {
+        return .{ .slice = .session };
+    }
+    if (std.mem.indexOf(u8, path, "/app.slice/")) |idx| {
+        const tail = path[idx + "/app.slice/".len ..];
+        if (tail.len == 0) return .{ .slice = .other };
+        // Could be "app-foo.scope" or "app-org.gnome.Terminal.slice/gnome-terminal-server.service"
+        // or "app-org.gnome.Terminal.slice/tmux-spawn-xxx.scope"
+        if (std.mem.indexOfScalar(u8, tail, '/')) |slash| {
+            const parent = tail[0..slash];
+            const leaf = tail[slash + 1 ..];
+            if (std.mem.startsWith(u8, parent, "app-gnome\\x2dsession\\x2dmanager") or std.mem.startsWith(u8, parent, "app-gnome-session-manager")) {
+                return .{ .slice = .session };
+            }
+            // Interactive CLI shells/sessions spawned inside a terminal are NOT GUI apps.
+            if (std.mem.startsWith(u8, leaf, "vte-spawn-") or std.mem.startsWith(u8, leaf, "tmux-spawn-")) {
+                return .{ .slice = .other };
+            }
+            if (cgroupUnitAppId(leaf, out)) |id| return .{ .slice = .app, .app_id = id };
+            if (cgroupUnitAppId(parent, out)) |id| return .{ .slice = .app, .app_id = id };
+            return .{ .slice = .background };
+        }
+        if (cgroupUnitAppId(tail, out)) |id| return .{ .slice = .app, .app_id = id };
+        return .{ .slice = .background };
+    }
+    return .{ .slice = .other };
+}
+
+/// Extract a value for `KEY=VAL` from a sysfs uevent file.
+pub fn ueventValue(txt: []const u8, key: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, txt, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trimEnd(u8, line, "\r");
+        if (std.mem.startsWith(u8, trimmed, key) and trimmed.len > key.len and trimmed[key.len] == '=') {
+            return trimmed[key.len + 1 ..];
+        }
+    }
+    return null;
+}
+
+/// Look up a PCI vendor:device pair (4-char lowercase hex, without "0x") in pci.ids text.
+/// Writes a concise display name into `out` and returns the slice, or null if not found.
+pub fn pciIdsLookup(pci_ids: []const u8, vendor_hex: []const u8, device_hex: []const u8, out: []u8) ?[]const u8 {
+    var in_vendor = false;
+    var vendor_name: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, pci_ids, '\n');
+    while (lines.next()) |raw| {
+        if (raw.len == 0 or raw[0] == '#') continue;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) continue;
+        if (line[0] != '\t') {
+            if (in_vendor) break;
+            if (line.len >= 6 and std.ascii.eqlIgnoreCase(line[0..4], vendor_hex) and line[4] == ' ') {
+                in_vendor = true;
+                vendor_name = std.mem.trim(u8, line[4..], " \t");
+            }
+        } else if (in_vendor and (line.len < 2 or line[1] != '\t')) {
+            if (line.len >= 7 and std.ascii.eqlIgnoreCase(line[1..5], device_hex) and line[5] == ' ') {
+                const dev_name = std.mem.trim(u8, line[5..], " \t");
+                // If device name has a friendly bracketed marketing name like "AD107M [GeForce RTX 4050]", prefer it.
+                const clean_dev = blk: {
+                    if (std.mem.indexOfScalar(u8, dev_name, '[')) |lb| {
+                        if (std.mem.indexOfScalarPos(u8, dev_name, lb + 1, ']')) |rb| {
+                            if (rb > lb + 1) break :blk dev_name[lb + 1 .. rb];
+                        }
+                    }
+                    break :blk dev_name;
+                };
+                const short_vendor = if (std.mem.indexOf(u8, vendor_name, "NVIDIA") != null)
+                    "NVIDIA"
+                else if (std.mem.indexOf(u8, vendor_name, "AMD") != null or std.mem.indexOf(u8, vendor_name, "Advanced Micro") != null)
+                    "AMD"
+                else if (std.mem.indexOf(u8, vendor_name, "Intel") != null)
+                    "Intel"
+                else
+                    vendor_name;
+                return std.fmt.bufPrint(out, "{s} {s}", .{ short_vendor, clean_dev }) catch null;
+            }
+        }
+    }
+    return null;
+}
+
 /// /etc/passwd line -> (name, uid)
 pub fn passwdLine(line: []const u8) ?struct { name: []const u8, uid: u32 } {
     var it = std.mem.splitScalar(u8, line, ':');
@@ -305,4 +513,58 @@ test "formatting uses comma decimals and adaptive units" {
     try t.expectEqualStrings("8,0 Kbps", bits(&b, 1000));
     try t.expectEqualStrings("1:02:03:04", uptime(&b, 86400 + 2 * 3600 + 3 * 60 + 4));
     try t.expect(heat(0) == null);
+}
+
+test "parseCgroup classifies apps, terminals, session and system slices" {
+    var buf: [128]u8 = undefined;
+    const g1 = parseCgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-brave\\x2dbrowser-1158455.scope\n", &buf);
+    try t.expectEqual(CgroupSlice.app, g1.slice);
+    try t.expectEqualStrings("brave-browser", g1.app_id);
+
+    const g2 = parseCgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.google.Chrome-897390.scope\n", &buf);
+    try t.expectEqual(CgroupSlice.app, g2.slice);
+    try t.expectEqualStrings("com.google.Chrome", g2.app_id);
+
+    const g3 = parseCgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.gnome.Terminal.slice/gnome-terminal-server.service\n", &buf);
+    try t.expectEqual(CgroupSlice.app, g3.slice);
+    try t.expectEqualStrings("org.gnome.Terminal", g3.app_id);
+
+    // Processes inside tmux/vte inside Terminal are CLI processes, not GUI apps
+    const g4 = parseCgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.gnome.Terminal.slice/tmux-spawn-1a9c11a1-a1e3-4365-b00e-c6c629a7a9dc.scope\n", &buf);
+    try t.expectEqual(CgroupSlice.other, g4.slice);
+    try t.expectEqualStrings("", g4.app_id);
+
+    const g5 = parseCgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/snap.firefox.firefox-1234abcd.scope\n", &buf);
+    try t.expectEqual(CgroupSlice.app, g5.slice);
+    try t.expectEqualStrings("firefox", g5.app_id);
+
+    const g6 = parseCgroup("0::/user.slice/user-1000.slice/user@1000.service/session.slice/pipewire.service\n", &buf);
+    try t.expectEqual(CgroupSlice.session, g6.slice);
+
+    const g7 = parseCgroup("0::/user.slice/user-1000.slice/user@1000.service/background.slice/tracker-miner-fs-3.service\n", &buf);
+    try t.expectEqual(CgroupSlice.background, g7.slice);
+
+    const g8 = parseCgroup("0::/system.slice/docker.service\n", &buf);
+    try t.expectEqual(CgroupSlice.system, g8.slice);
+}
+
+test "ueventValue and pciIdsLookup" {
+    const uev = "DRIVER=amdgpu\nPCI_CLASS=30000\nPCI_SLOT_NAME=0000:06:00.0\n";
+    try t.expectEqualStrings("amdgpu", ueventValue(uev, "DRIVER").?);
+    try t.expectEqualStrings("0000:06:00.0", ueventValue(uev, "PCI_SLOT_NAME").?);
+    try t.expect(ueventValue(uev, "MISSING") == null);
+
+    const sample_ids =
+        "# PCI IDs\n" ++
+        "1002  Advanced Micro Devices, Inc. [AMD/ATI]\n" ++
+        "\t1900  Phoenix3\n" ++
+        "10de  NVIDIA Corporation\n" ++
+        "\t28a1  AD107M [GeForce RTX 4050 Max-Q / Mobile]\n" ++
+        "8086  Intel Corporation\n" ++
+        "\t9a49  TigerLake-LP GT2 [Iris Xe Graphics]\n";
+    var out: [128]u8 = undefined;
+    try t.expectEqualStrings("AMD Phoenix3", pciIdsLookup(sample_ids, "1002", "1900", &out).?);
+    try t.expectEqualStrings("NVIDIA GeForce RTX 4050 Max-Q / Mobile", pciIdsLookup(sample_ids, "10de", "28a1", &out).?);
+    try t.expectEqualStrings("Intel Iris Xe Graphics", pciIdsLookup(sample_ids, "8086", "9a49", &out).?);
+    try t.expect(pciIdsLookup(sample_ids, "9999", "0000", &out) == null);
 }
