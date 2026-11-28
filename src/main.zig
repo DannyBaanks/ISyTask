@@ -153,6 +153,7 @@ fn onActivate(_: *c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
         c.gtk_window_present(@ptrCast(@alignCast(w)));
         return;
     }
+    c.gtk_window_set_default_icon_name("dev.isyco.IsyTask");
     loadAppIcons();
     buildWindow();
     _ = tick(null);

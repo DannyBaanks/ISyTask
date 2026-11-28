@@ -31,6 +31,10 @@ confirmación. `Ctrl+F` busca por nombre o PID.
 En la página de [**Releases**](https://github.com/DannyBaanks/ISyTask/releases) tienes paquetes listos sin necesidad de compilar ni instalar Zig:
 
 ```sh
+# AppImage (portable, cualquier distro x86_64)
+chmod +x ISyTask-0.1.0-x86_64.AppImage
+./ISyTask-0.1.0-x86_64.AppImage
+
 # Ubuntu 24.04 / Debian (.deb)
 sudo apt install ./isytask_0.1.0_amd64.deb
 
@@ -38,6 +42,14 @@ sudo apt install ./isytask_0.1.0_amd64.deb
 tar -xzf isytask-0.1.0-linux-x86_64.tar.gz
 cd isytask-0.1.0-linux-x86_64
 ./install.sh
+```
+
+Para generar e instalar el AppImage con entrada e icono de escritorio desde el repositorio:
+
+```sh
+zig build -Doptimize=ReleaseSafe
+bash scripts/build_appimage.sh 0.1.0
+bash scripts/install_appimage.sh dist/ISyTask-0.1.0-x86_64.AppImage
 ```
 
 ## Compilar desde código fuente
