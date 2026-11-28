@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <!-- Base squircle gradient -->
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#172033"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#090e1a"/>
+    </linearGradient>
+
+    <!-- Top bevel highlight -->
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.45"/>
+      <stop offset="40%" stop-color="#38bdf8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.5"/>
+    </linearGradient>
+
+    <!-- Screen inset background -->
+    <linearGradient id="screenGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#0d1b2e"/>
+    </linearGradient>
+
+    <!-- Pulse line gradient -->
+    <linearGradient id="pulseGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="45%" stop-color="#22d3ee"/>
+      <stop offset="80%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#a7f3d0"/>
+    </linearGradient>
+
+    <!-- Area fill under pulse -->
+    <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.42"/>
+      <stop offset="70%" stop-color="#0ea5e9" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <!-- Secondary subtle GPU/mem curve -->
+    <linearGradient id="secGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#c084fc" stop-opacity="0.75"/>
+    </linearGradient>
+
+    <!-- Drop shadow for base -->
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="4" stdDeviation="3.5" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+
+    <!-- Soft glow for the pulse line -->
+    <filter id="glow" filterUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
+      <feGaussianBlur stdDeviation="2.4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Clip for inner monitor screen -->
+    <clipPath id="screenClip">
+      <rect x="18" y="30" width="92" height="62" rx="10" ry="10"/>
+    </clipPath>
+  </defs>
+
+  <!-- GNOME HIG base plate (bottom 3D lip) -->
+  <rect x="10" y="14" width="108" height="106" rx="24" ry="24" fill="#060a13" filter="url(#shadow)"/>
+
+  <!-- Main squircle body -->
+  <rect x="10" y="10" width="108" height="106" rx="24" ry="24" fill="url(#bgGrad)"/>
+
+  <!-- Subtle metallic rim -->
+  <rect x="11" y="11" width="106" height="104" rx="23" ry="23" fill="none" stroke="url(#rimGrad)" stroke-width="2"/>
+
+  <!-- Top bar mini indicators (CPU / MEM / GPU) -->
+  <circle cx="24" cy="21" r="3.2" fill="#22d3ee"/>
+  <circle cx="34" cy="21" r="3.2" fill="#a78bfa"/>
+  <circle cx="44" cy="21" r="3.2" fill="#34d399"/>
+  <!-- Mini header bar pill -->
+  <rect x="80" y="18.5" width="28" height="5" rx="2.5" fill="#1e293b"/>
+  <rect x="80" y="18.5" width="18" height="5" rx="2.5" fill="#38bdf8" opacity="0.85"/>
+
+  <!-- Monitor screen container -->
+  <rect x="18" y="30" width="92" height="62" rx="10" ry="10" fill="url(#screenGrad)" stroke="#1e3a5f" stroke-width="1.5"/>
+
+  <!-- Clipped screen content -->
+  <g clip-path="url(#screenClip)">
+    <!-- Performance grid lines -->
+    <g stroke="#38bdf8" stroke-opacity="0.13" stroke-width="1">
+      <line x1="18" y1="45.5" x2="110" y2="45.5"/>
+      <line x1="18" y1="61" x2="110" y2="61"/>
+      <line x1="18" y1="76.5" x2="110" y2="76.5"/>
+      <line x1="36.4" y1="30" x2="36.4" y2="92"/>
+      <line x1="54.8" y1="30" x2="54.8" y2="92"/>
+      <line x1="73.2" y1="30" x2="73.2" y2="92"/>
+      <line x1="91.6" y1="30" x2="91.6" y2="92"/>
+    </g>
+
+    <!-- Secondary background curve (Memory/GPU) -->
+    <path d="M 16 78 C 28 76, 36 69, 48 70 C 60 71, 68 58, 80 62 C 92 66, 100 56, 112 58"
+          fill="none" stroke="url(#secGrad)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Area fill under main CPU pulse -->
+    <path d="M 16 74 L 30 74 L 38 66 L 45 77 L 55 43 L 65 81 L 74 56 L 82 64 L 94 49 L 112 52 L 112 94 L 16 94 Z"
+          fill="url(#areaGrad)"/>
+
+    <!-- Main glowing CPU pulse waveform -->
+    <path d="M 16 74 L 30 74 L 38 66 L 45 77 L 55 43 L 65 81 L 74 56 L 82 64 L 94 49 L 106 51"
+          fill="none" stroke="url(#pulseGrad)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)"/>
+
+    <!-- Live telemetry dot -->
+    <circle cx="106" cy="51" r="4.2" fill="#a7f3d0" filter="url(#glow)"/>
+    <circle cx="106" cy="51" r="2.2" fill="#ffffff"/>
+  </g>
+
+  <!-- Bottom resource bars (Task Manager style telemetry meters) -->
+  <!-- CPU bar -->
+  <rect x="20" y="100" width="26" height="6" rx="3" fill="#1e293b"/>
+  <rect x="20" y="100" width="19" height="6" rx="3" fill="#22d3ee"/>
+
+  <!-- RAM bar -->
+  <rect x="51" y="100" width="26" height="6" rx="3" fill="#1e293b"/>
+  <rect x="51" y="100" width="16" height="6" rx="3" fill="#a78bfa"/>
+
+  <!-- GPU bar -->
+  <rect x="82" y="100" width="26" height="6" rx="3" fill="#1e293b"/>
+  <rect x="82" y="100" width="21" height="6" rx="3" fill="#34d399"/>
+</svg>
