@@ -69,6 +69,34 @@ zig build -Doptimize=ReleaseSafe
 - **Wayland y X11 sin depender de protocolos de compositor**: las aplicaciones se detectan nativamente leyendo `/proc/<pid>/cgroup` (`app.slice/app-*`, `snap.*`) y el catálogo `.desktop` del sistema (`g_app_info`), filtrando daemons con `NoDisplay=true`, y complementando con `_NET_CLIENT_LIST` de X11 cuando está disponible.
 - **CPU-first y multi-GPU (AMD / Intel / NVIDIA / sin GPU)**: el núcleo de ISyTask corre íntegramente en CPU. Las GPUs AMD (`amdgpu`) e Intel (`i915`/`xe`) se muestrean de forma síncrona y nativa desde `/sys/class/drm` y `hwmon` sin binarios externos; `nvidia-smi` solo se consulta de forma asíncrona si hay una GPU NVIDIA presente.
 
+## Métricas sin GUI (`isytask-metrics`, esquema v1)
+
+`zig build` también instala `zig-out/bin/isytask-metrics`: el mismo `Sampler` de la GUI en modo
+headless (sin ventana, sin X11, sin discos/red/GPU, sin cmdline). Toma dos muestras separadas por
+`--interval-ms` (100..5000, defecto 1000), imprime UN documento JSON y termina. Solo lectura: no abre
+puertos ni sockets y nunca envía señales.
+
+```bash
+isytask-metrics --sort cpu --limit 10          # top por CPU
+isytask-metrics --sort mem --min-mem 100000000 # filtros: --min-cpu --min-mem --min-io --include-kernel
+isytask-metrics --pid 1234 --interval-ms 500   # detalle de un PID
+```
+
+Contrato (`schema: "isytask.process-metrics"`, `version: 1`):
+- `host`: `boot_id`, `btime`, `ncpu`, `clk_tck`, `mem_total_bytes`. La identidad de un proceso es
+  `(boot_id, pid, starttime_ticks)`: un PID reciclado cambia `starttime_ticks`.
+- `cpu_pct`: % de **toda la máquina** (todos los núcleos = 100) en `interval_ms`.
+- `mem_private_bytes`: residente privado (statm resident − shared, ≈ RssAnon); no es RSS total.
+- `io_bps`: bytes/s de E/S de almacenamiento (`read_bytes + write_bytes`).
+- Desconocido ≠ cero: `cpu_pct: null` + `cpu_unknown: "cold"` cuando no hay muestra previa válida
+  (primera vez o PID reciclado); `io_bps: null` + `io_unknown: "cold" | "not_readable"`.
+- Nunca emite entorno, argv, ruta del ejecutable, nombre de usuario ni credenciales (solo `uid`).
+- `overhead`: ms de cada muestra, CPU propia y procesos recorridos (≈ 20–25 ms y ≈ 45 ms de CPU con ~560 procesos).
+
+Prueba local real con procesos acotados: `scripts/metrics-smoke.sh` (bucle ocupado de 20 s, dormido,
+PID salido; compara contra un delta independiente de `/proc/<pid>/stat` con tolerancia ±3 pp porque
+no comparten snapshot).
+
 ## Tests
 
 ```sh

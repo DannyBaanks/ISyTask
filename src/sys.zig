@@ -3,10 +3,10 @@
 const std = @import("std");
 const c = @import("c");
 const parse = @import("parse.zig");
+const core = @import("metrics_core.zig");
 const Io = std.Io;
 
 pub const page_size: u64 = 4096;
-const clk_tck: f64 = 100.0; // USER_HZ on Linux is always 100 for /proc
 
 pub const Section = enum(u8) { apps = 0, background = 1, system = 2 };
 
@@ -23,6 +23,9 @@ pub const Proc = struct {
     cpu: f64, // % of the whole machine
     mem: u64, // private bytes
     disk: ?f64, // bytes/s, null when /proc/<pid>/io is not readable
+    starttime: u64 = 0, // clock ticks since boot: (boot_id, pid, starttime) identifies the process
+    cold: bool = true, // no valid previous sample: cpu/disk are placeholders, not measurements
+    io_unknown: ?core.IoUnknown = null,
     threads: u32,
     nice: i32,
     has_window: bool,
@@ -96,13 +99,12 @@ pub const Snapshot = struct {
     commit_limit: u64 = 0,
 };
 
-const Prev = struct { ticks: u64, io: ?u64, start: u64 };
 
 pub const Sampler = struct {
     gpa: std.mem.Allocator,
     io: Io,
     arena: std.heap.ArenaAllocator,
-    prev: std.AutoHashMapUnmanaged(i32, Prev) = .empty,
+    prev: core.Tracker = .{},
     prev_cpu: []parse.CpuTimes,
     ncpu: usize,
     users: std.AutoHashMapUnmanaged(u32, [:0]const u8) = .empty,
@@ -118,8 +120,18 @@ pub const Sampler = struct {
     x11: ?X11 = null,
     buf: []u8,
     self_uid: u32,
+    headless: bool = false,
+
+    pub const Options = struct {
+        /// Processes, CPU and memory only: no X11, no disks/NICs/GPUs, no cmdline.
+        headless: bool = false,
+    };
 
     pub fn init(gpa: std.mem.Allocator, io: Io) !Sampler {
+        return initOpts(gpa, io, .{});
+    }
+
+    pub fn initOpts(gpa: std.mem.Allocator, io: Io, opts: Options) !Sampler {
         const ncpu = std.Thread.getCpuCount() catch 1;
         var s: Sampler = .{
             .gpa = gpa,
@@ -129,9 +141,11 @@ pub const Sampler = struct {
             .ncpu = ncpu,
             .buf = try gpa.alloc(u8, 1 << 20),
             .self_uid = @intCast(c.getuid()),
+            .headless = opts.headless,
         };
         @memset(s.prev_cpu, .{});
         try s.loadUsers();
+        if (opts.headless) return s;
         try s.discoverDevices();
         s.cpu_model = try s.readCpuModel();
         s.x11 = X11.open();
@@ -219,7 +233,7 @@ pub const Sampler = struct {
         return true;
     }
 
-    fn readSmallFile(path: []const u8, out: []u8) ?[]u8 {
+    pub fn readSmallFile(path: []const u8, out: []u8) ?[]u8 {
         var z: [256]u8 = undefined;
         const pz = std.fmt.bufPrintSentinel(&z, "{s}", .{path}, 0) catch return null;
         const fd = c.open(pz.ptr, c.O_RDONLY | c.O_CLOEXEC);
@@ -380,9 +394,11 @@ pub const Sampler = struct {
         s.sampleMem(&snap);
         if (s.x11) |*x| x.pids(s.gpa, &s.win_pids);
         snap.procs = try s.sampleProcs(a, &snap);
-        s.sampleDisks();
-        s.sampleNets();
-        s.sampleGpus();
+        if (!s.headless) {
+            s.sampleDisks();
+            s.sampleNets();
+            s.sampleGpus();
+        }
         if (s.read("/proc/uptime")) |u| {
             var it = std.mem.tokenizeAny(u8, u, " .");
             snap.uptime_s = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
@@ -439,11 +455,9 @@ pub const Sampler = struct {
 
     fn sampleProcs(s: *Sampler, a: std.mem.Allocator, snap: *Snapshot) ![]Proc {
         var list: std.ArrayList(Proc) = .empty;
-        var seen: std.AutoHashMapUnmanaged(i32, void) = .empty;
         var proc = try Io.Dir.openDirAbsolute(s.io, "/proc", .{ .iterate = true });
         defer proc.close(s.io);
         var it = proc.iterate();
-        const total_ticks = s.dt * clk_tck * @as(f64, @floatFromInt(s.ncpu));
         while (try it.next(s.io)) |e| {
             const pid = std.fmt.parseInt(i32, e.name, 10) catch continue;
             var p: [64]u8 = undefined;
@@ -464,7 +478,7 @@ pub const Sampler = struct {
             if (io_txt) |txt| io_total = (parse.keyNumber(txt, "read_bytes:") orelse 0) + (parse.keyNumber(txt, "write_bytes:") orelse 0);
 
             var cmd: [:0]const u8 = "";
-            if (!kernel) {
+            if (!kernel and !s.headless) {
                 if (s.read(std.fmt.bufPrint(&p, "/proc/{d}/cmdline", .{pid}) catch continue)) |raw| {
                     const trimmed = std.mem.trimEnd(u8, raw, "\x00");
                     const owned = try a.dupeZ(u8, trimmed);
@@ -490,17 +504,11 @@ pub const Sampler = struct {
             if (exe.len > 0 and comm.len >= 15) name = std.fs.path.basename(exe);
             const group: []const u8 = if (kernel) parse.kernelGroupName(comm) else name;
 
-            const gop = try s.prev.getOrPut(s.gpa, pid);
-            var cpu: f64 = 0;
-            var disk: ?f64 = if (io_total == null) null else 0;
-            if (gop.found_existing and gop.value_ptr.start == st.starttime) {
-                cpu = 100.0 * @as(f64, @floatFromInt(st.ticks -| gop.value_ptr.ticks)) / total_ticks;
-                if (io_total) |now_io| if (gop.value_ptr.io) |old| {
-                    disk = @as(f64, @floatFromInt(now_io -| old)) / s.dt;
-                };
-            }
-            gop.value_ptr.* = .{ .ticks = st.ticks, .io = io_total, .start = st.starttime };
-            try seen.put(a, pid, {});
+            // One delta implementation (metrics_core) for the GUI and the headless interface.
+            // The GUI keeps showing a cold row as 0 % / 0 B/s; `cold` says it is not a measurement.
+            const d = try s.prev.observe(s.gpa, pid, .{ .ticks = st.ticks, .io = io_total, .start = st.starttime }, s.dt, s.ncpu);
+            const cpu: f64 = d.cpu_pct orelse 0;
+            const disk: ?f64 = if (io_total == null) null else (d.io_bps orelse 0);
 
             var cgroup_app: []const u8 = "";
             var in_bg_slice = false;
@@ -530,6 +538,9 @@ pub const Sampler = struct {
                 .cpu = @min(100.0, cpu),
                 .mem = mem,
                 .disk = disk,
+                .starttime = st.starttime,
+                .cold = d.cold(),
+                .io_unknown = d.io_unknown,
                 .threads = st.threads,
                 .nice = st.nice,
                 .has_window = s.win_pids.contains(pid),
@@ -540,12 +551,7 @@ pub const Sampler = struct {
             });
         }
         // forget exited pids so a reused pid never inherits old counters
-        var pit = s.prev.iterator();
-        var dead: std.ArrayList(i32) = .empty;
-        while (pit.next()) |kv| {
-            if (!seen.contains(kv.key_ptr.*)) try dead.append(a, kv.key_ptr.*);
-        }
-        for (dead.items) |pid| _ = s.prev.remove(pid);
+        try s.prev.endTick(s.gpa);
         return list.items;
     }
 
