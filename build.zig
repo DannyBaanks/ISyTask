@@ -29,6 +29,18 @@ pub fn build(b: *std.Build) void {
     run.step.dependOn(b.getInstallStep());
     b.step("run", "Run isytask").dependOn(&run.step);
 
+    // Headless, read-only process metrics (no GUI): same Sampler, one JSON document per run.
+    // Links only libc + X11 (the Sampler's X11 code is compiled in but never opened headless).
+    const metrics = b.addExecutable(.{ .name = "isytask-metrics", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/metrics.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "c", .module = tc.createModule() }},
+    }) });
+    metrics.root_module.linkSystemLibrary("x11", .{});
+    b.installArtifact(metrics);
+
     const vt = b.addExecutable(.{ .name = "vtest", .root_module = b.createModule(.{
         .root_source_file = b.path("src/vtest.zig"),
         .target = target,
@@ -45,5 +57,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     }) });
-    b.step("test", "Run parser tests").dependOn(&b.addRunArtifact(sys_tests).step);
+    const core_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/metrics_core.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const test_step = b.step("test", "Run parser and metrics-core tests");
+    test_step.dependOn(&b.addRunArtifact(sys_tests).step);
+    test_step.dependOn(&b.addRunArtifact(core_tests).step);
 }
